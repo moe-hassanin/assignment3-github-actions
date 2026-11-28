@@ -1,0 +1,166 @@
+name: 02 - Monitoring and Drift Detection
+
+# Pipeline 2: started MANUALLY from the Actions tab ("Run workflow").
+# It is never started automatically by Pipeline 1.
+on:
+  workflow_dispatch:
+    inputs:
+      scenario:
+        description: "Production data scenario"
+        required: true
+        default: normal
+        type: choice
+        options:
+          - normal
+          - drift
+
+permissions:
+  contents: read
+  actions: write   # read artifacts of other runs + dispatch Pipeline 3
+
+env:
+  PYTHON_VERSION: "3.12"
+  BASELINE_ACCURACY: "0.892"
+  ALLOWED_ACCURACY_DROP: "0.10"
+
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Find latest published deployed-model
+        id: latest
+        run: |
+          RUN_ID=$(gh api "repos/${{ github.repository }}/actions/artifacts?name=deployed-model&per_page=100" \
+            --jq '[.artifacts[] | select(.expired == false)] | sort_by(.created_at) | last | .workflow_run.id // empty')
+          if [ -z "$RUN_ID" ]; then
+            echo "ERROR: No deployed-model artifact found. Run Pipeline 1 first."
+            exit 1
+          fi
+          echo "Latest deployed-model comes from run $RUN_ID"
+          echo "run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
+
+      - name: Download deployed model
+        uses: actions/download-artifact@v4
+        with:
+          name: deployed-model
+          path: deployed
+          run-id: ${{ steps.latest.outputs.run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Show deployed model info
+        run: cat deployed/model_info.json
+
+      - name: Generate production data
+        run: python data/generate_data.py
+
+      - name: Select production dataset
+        id: data
+        run: |
+          if [ "${{ inputs.scenario }}" = "drift" ]; then
+            echo "file=data/test_B.csv" >> "$GITHUB_OUTPUT"
+          else
+            echo "file=data/test_A.csv" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Evaluate deployed model on production data
+        run: |
+          echo "Scenario: ${{ inputs.scenario }} -> ${{ steps.data.outputs.file }}"
+          python -m app.predict \
+            --model deployed/model.joblib \
+            --data "${{ steps.data.outputs.file }}" \
+            --metrics monitoring/monitor_metrics.json
+
+      - name: Drift check
+        id: drift
+        env:
+          METRICS_FILE: monitoring/monitor_metrics.json
+        run: |
+          # Exit code 10 = DRIFT DETECTED (expected decision, not a failure).
+          set +e
+          python scripts/check_drift.py
+          CODE=$?
+          set -e
+          case "$CODE" in
+            0)  echo "drift_detected=false" >> "$GITHUB_OUTPUT"; RESULT="NO DRIFT" ;;
+            10) echo "drift_detected=true"  >> "$GITHUB_OUTPUT"; RESULT="DRIFT DETECTED" ;;
+            *)  echo "ERROR: drift check failed with exit code $CODE"; exit "$CODE" ;;
+          esac
+          echo "result=$RESULT" >> "$GITHUB_OUTPUT"
+          echo "Monitoring decision: $RESULT"
+
+      - name: Write monitoring result
+        run: |
+          python - <<'EOF'
+          import json
+          m = json.load(open("monitoring/monitor_metrics.json"))
+          baseline = float("${{ env.BASELINE_ACCURACY }}")
+          drop = float("${{ env.ALLOWED_ACCURACY_DROP }}")
+          result = {
+              "scenario": "${{ inputs.scenario }}",
+              "dataset": "${{ steps.data.outputs.file }}",
+              "deployed_model_run_id": "${{ steps.latest.outputs.run_id }}",
+              "accuracy": m["accuracy"],
+              "f1": m["f1"],
+              "baseline_accuracy": baseline,
+              "allowed_accuracy_drop": drop,
+              "threshold": round(baseline - drop, 4),
+              "result": "${{ steps.drift.outputs.result }}",
+              "drift_detected": "${{ steps.drift.outputs.drift_detected }}" == "true",
+              "monitor_run_id": "${{ github.run_id }}",
+          }
+          json.dump(result, open("monitoring/monitoring_result.json", "w"), indent=2)
+          print(json.dumps(result, indent=2))
+          EOF
+
+      - name: Publish monitoring result
+        uses: actions/upload-artifact@v4
+        with:
+          name: monitoring-result
+          path: monitoring/
+          if-no-files-found: error
+
+      - name: "NO DRIFT: keep current model"
+        if: steps.drift.outputs.drift_detected == 'false'
+        run: echo "NO DRIFT - the current model stays deployed. Pipeline 3 is NOT triggered."
+
+      - name: "DRIFT DETECTED: trigger Pipeline 3"
+        if: steps.drift.outputs.drift_detected == 'true'
+        run: |
+          gh workflow run 03-retrain-model.yml \
+            --repo "${{ github.repository }}" \
+            --ref "${{ github.ref_name }}" \
+            -f monitor_run_id="${{ github.run_id }}"
+          echo "DRIFT DETECTED - Pipeline 3 (retraining) has been dispatched."
+
+      - name: Job summary
+        run: |
+          {
+            echo "## Monitoring result: ${{ steps.drift.outputs.result }}"
+            echo ""
+            echo "| Item | Value |"
+            echo "|---|---|"
+            echo "| Scenario | ${{ inputs.scenario }} (\`${{ steps.data.outputs.file }}\`) |"
+            echo "| Deployed model from run | ${{ steps.latest.outputs.run_id }} |"
+            python -c "import json;r=json.load(open('monitoring/monitoring_result.json'));print(f\"| Accuracy | {r['accuracy']:.4f} |\n| F1 | {r['f1']:.4f} |\n| Threshold | {r['threshold']:.4f} |\")"
+            if [ "${{ steps.drift.outputs.drift_detected }}" = "true" ]; then
+              echo "| Action | Pipeline 3 triggered automatically |"
+            else
+              echo "| Action | Keep current model, Pipeline 3 not triggered |"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

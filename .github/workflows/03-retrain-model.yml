@@ -1,0 +1,127 @@
+name: 03 - Retraining and Redeployment (Model B)
+run-name: "03 - Retrain Model B (triggered by monitoring run ${{ inputs.monitor_run_id }})"
+
+# Pipeline 3: dispatched automatically by Pipeline 2 when drift is detected.
+# Do not start it manually.
+on:
+  workflow_dispatch:
+    inputs:
+      monitor_run_id:
+        description: "Run ID of the monitoring run that detected drift"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read   # download the monitoring-result artifact from Pipeline 2
+
+env:
+  PYTHON_VERSION: "3.12"
+
+jobs:
+  retrain-model-b:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Download monitoring result from Pipeline 2
+        uses: actions/download-artifact@v4
+        with:
+          name: monitoring-result
+          path: monitoring
+          run-id: ${{ inputs.monitor_run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Verify that drift was detected
+        run: |
+          cat monitoring/monitoring_result.json
+          python - <<'EOF'
+          import json, sys
+          r = json.load(open("monitoring/monitoring_result.json"))
+          if not r.get("drift_detected"):
+              print("ERROR: The triggering monitoring run did not detect drift. Refusing to retrain.")
+              sys.exit(1)
+          print(f"Confirmed: {r['result']} (accuracy {r['accuracy']:.4f} < threshold {r['threshold']:.4f})")
+          EOF
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Prepare updated training data
+        run: python data/generate_data.py
+
+      - name: Run tests
+        run: python -m pytest -v tests/test_pipeline.py
+
+      - name: Train Model B (train_AB)
+        run: |
+          python -m app.train \
+            --train data/train_AB.csv \
+            --model artifacts/model.joblib \
+            --metrics artifacts/train_metrics.json \
+            --version B
+
+      - name: Evaluate Model B on independent test data (test_C)
+        run: |
+          python -m app.predict \
+            --model artifacts/model.joblib \
+            --data data/test_C.csv \
+            --metrics artifacts/test_metrics.json
+
+      - name: Quality gate (accuracy & F1 >= 0.70)
+        env:
+          MODEL_METRICS_FILE: artifacts/test_metrics.json
+          ACCURACY_THRESHOLD: "0.70"
+          F1_THRESHOLD: "0.70"
+        run: python scripts/quality_gate.py
+
+      - name: Write model info
+        run: |
+          cat > artifacts/model_info.json <<EOF
+          {
+            "model_version": "B",
+            "training_data": "data/train_AB.csv",
+            "evaluation_data": "data/test_C.csv",
+            "triggered_by_monitor_run": "${{ inputs.monitor_run_id }}",
+            "workflow": "${{ github.workflow }}",
+            "run_id": "${{ github.run_id }}",
+            "commit": "${{ github.sha }}"
+          }
+          EOF
+          cp monitoring/monitoring_result.json artifacts/trigger_monitoring_result.json
+          cat artifacts/model_info.json
+
+      # Only reached if the quality gate above passed.
+      - name: Publish Model B as deployed-model
+        uses: actions/upload-artifact@v4
+        with:
+          name: deployed-model
+          path: |
+            artifacts/model.joblib
+            artifacts/train_metrics.json
+            artifacts/test_metrics.json
+            artifacts/model_info.json
+            artifacts/trigger_monitoring_result.json
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Job summary
+        run: |
+          {
+            echo "## Model B published as the new \`deployed-model\`"
+            echo ""
+            echo "Triggered automatically by monitoring run ${{ inputs.monitor_run_id }}."
+            echo ""
+            echo "| Metric | Test C | Threshold |"
+            echo "|---|---|---|"
+            python -c "import json;m=json.load(open('artifacts/test_metrics.json'));print(f\"| Accuracy | {m['accuracy']:.4f} | 0.70 |\n| F1 | {m['f1']:.4f} | 0.70 |\")"
+          } >> "$GITHUB_STEP_SUMMARY"

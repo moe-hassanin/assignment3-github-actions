@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+artifacts/
+monitoring/
+deployed/
+data/*.csv
+.venv/
+Assignment*.pdf
